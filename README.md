@@ -16,7 +16,7 @@
 
 ## English summary
 
-A DSH (DeepSeek Harness) plugin bundle that declares three agent presets. Two of them — `outsourcing-expert` and `outsourcing-expert-reverse` — make the top-level agent do no work itself: every non-management tool call (`read`, `write`, `pwsh`, `web_search`, `workflow`, `skill`, …) is **denied at the harness boundary**, so the task has to go to a subagent, and the chosen provider and model have to be named in each delegation. Before the first delegation the leader must look up the available subagent models and research them once; that research is cached at `<DSH_HOME>/outsourcing-expert/models.json` and inlined into the system prompt from then on, so later sessions skip it entirely. On DSH 0.2.2-rc.3 delegation returns an activation receipt immediately; the plugin waits for the scout's lifecycle completion before caching its answer and admitting more delegations. `outsourcing-expert-reverse` deliberately picks the model least suited to the task. The third preset, `leader` (领导模式), keeps the standard mode's identity (it may do work itself, nothing is denied) and keeps its own discovery/tiering/web-verification discipline; the plugin only injects the same global capability table (and builds it when empty) into its prompt.
+A DSH (DeepSeek Harness) plugin bundle that declares three agent presets. Two of them — `outsourcing-expert` and `outsourcing-expert-reverse` — make the top-level agent do no work itself: every non-management tool call (`read`, `write`, `pwsh`, `web_search`, `workflow`, `skill`, …) is **denied at the harness boundary**, so the task has to go to a subagent, and the chosen provider and model have to be named in each delegation. Before the first delegation the leader must look up the available subagent models and research them once; that research is cached at `<DSH_HOME>/outsourcing-expert/models.json` and inlined into the system prompt from then on, so later sessions skip it entirely. On DSH 0.2.2-rc.3 and 0.3.0-rc.1, delegation returns an activation receipt immediately. The plugin waits for the scout to finish before caching its answer and admitting more delegations. `outsourcing-expert-reverse` deliberately picks the model least suited to the task. The third preset, `leader` (领导模式), keeps the standard mode's identity (it may do work itself, nothing is denied) and keeps its own discovery/tiering/web-verification discipline; the plugin only injects the same global capability table (and builds it when empty) into its prompt.
 
 Install: `dsh plugin --profile <profile> add dsh-outsourcing-expert` (or from GitHub: `github:Funny1Potato/dsh-outsourcing-expert`), then start a new session and pick 外包高手, 外包高手（独具慧眼） or 领导模式. Only the three presets this bundle declares are affected; other presets are untouched.
 
@@ -56,7 +56,7 @@ Install: `dsh plugin --profile <profile> add dsh-outsourcing-expert` (or from Gi
 1. **第一轮（本机没有缓存时）——侦察候选模型的能力**
    - 调 `list_subagent_models` 拿到**完整的授权模型名册**（无参数列 provider，再按 provider 列模型）；
    - 从名册里**随机挑一个**模型当「侦察兵」（不挑「看起来最强」的）；
-   - 用 `subagent` 显式指定这个模型，把**完整名册**贴进委派提示，要求它**自己**用 `web_search` 逐个查「擅长什么、适合哪类任务、评测口碑如何」并附来源，按固定格式返回一张**能力表**（别让它再往下委派——它在深度上限，再派会被系统拒）。0.2.2-rc.3 会立即返回名称，需等完成通知再使用结果；可用 `wait_agent` 等待，或结束当前轮让通知唤醒；
+   - 用 `subagent` 显式指定这个模型，把**完整名册**贴进委派提示，要求它**自己**用 `web_search` 逐个查「擅长什么、适合哪类任务、评测口碑如何」并附来源，按固定格式返回一张**能力表**（别让它再往下委派——它在深度上限，再派会被系统拒）。DSH 0.2.2-rc.3 和 0.3.0-rc.1 会立即返回名称，需等完成通知再使用结果。可用 `wait_agent` 等待，或结束当前轮让通知唤醒。
    - 名册拿不到时**不要瞎猜**：跳过侦察、省略 `provider`/`model` 交给默认路线。
    - **顺序是代码强制的**：必须**先查名册**才准发第一条委派，侦察尚未完成时不能再派业务任务。启动回执不能解除这道门，也不能当作能力表。对于仍暴露 `run_in_background` 的旧工具，保留原来的前台限制；当前异步工具不传这个已移除的参数。
    - **侦察结果由插件自动落盘**（见下方「能力表缓存」）：异步模式监听 `subagent/end`，按 `runId` 配对，只缓存成功完成的最终回答；之后**所有会话都不再侦察**。
@@ -117,7 +117,9 @@ dsh plugin --profile <profile> add link:<本目录绝对路径>
 
 Desktop 端走界面最省事（**插件 → 添加插件**，填包名 `dsh-outsourcing-expert`，或 GitHub 名、本地目录绝对路径、`link:<路径>`）；要用命令行管 `desktop` profile，得用桌面端**自带的那份** `dsh`（`where dsh` 里排第一的那个），别的 dsh 安装会被拒（`profile "desktop" is managed exclusively by the Electron application`）。装完后**新建会话**，在 preset 选择里选「外包高手」「外包高手（独具慧眼）」或「领导模式」。
 
-插件面向 **DSH 0.2.x**。persona 文案里只出现宿主注册过的 `{{model}}` / `{{provider}}`：0.2.x 的 prompt 装配是严格解析的，引用未注册的变量会让整轮直接抛 `unknown prompt variable`（1.2.3 及更早的版本在这里留了一句 0.1.x 时代的 `{{cwd}}`，导致三份 preset 全部发不出消息，见 [issue #1](https://github.com/Funny1Potato/dsh-outsourcing-expert/issues/1)）。工作目录不需要自己写——persona 行默认 `includeRuntimeContext: true`，宿主会把「当前工作目录」等作为运行时上下文单独注入。
+插件 1.2.6 已在 **DSH 0.2.2-rc.3 和 0.3.0-rc.1** 上验证。升级后请重启 DSH 并新建会话，无需修改预设配置。
+
+persona 文案里只使用宿主注册过的 `{{model}}` / `{{provider}}`。宿主严格解析提示词，引用未注册的变量会让整轮直接抛 `unknown prompt variable`（1.2.3 及更早的版本在这里留了一句 0.1.x 时代的 `{{cwd}}`，导致三份 preset 全部发不出消息，见 [issue #1](https://github.com/Funny1Potato/dsh-outsourcing-expert/issues/1)）。工作目录不需要自己写——persona 行默认 `includeRuntimeContext: true`，宿主会把「当前工作目录」等作为运行时上下文单独注入。
 
 ## 文件
 
@@ -149,9 +151,11 @@ node --test tests/preset-loading.test.mjs  # issue #2：三个 preset 各挂一�
 node scripts/verify-host.cjs  # Windows 自动定位 PATH 中 dsh.cmd 所属桌面运行时；全程隔离 DSH_HOME
 ```
 
-### DSH 0.2.2-rc.3 运行期兼容与复验
+### DSH 0.2.2-rc.3 和 0.3.0-rc.1 运行期兼容与复验
 
-该版本的官方 standard preset 仍通过 `@deepseek-ai/dsh-tool-subagent` 注册 `subagent` / `subagent_fork`；移除的是旧的前台/后台调用方式。工具只返回启动名称，最终结果通过完成通知送达。配置中的 `modelSelectionSettings` 也已拆为 `modelSelection` 与 `modelDiscovery`，旧字段不能启用选模或名册。本包已同步三份花名册，放行 `wait_agent`，并根据实际 schema 选择等待方式；若会话只有 fork 就只提示 fork，完全没有委派工具时会明确报告配置问题。
+三个预设沿用 `modelSelection` 和 `modelDiscovery` 开启选模与名册查询。两个宿主版本都支持 `subagent` 和 `subagent_fork`，委派后先返回名称，最终结果通过完成通知送达。
+
+DSH 0.3.0-rc.1 改用了工具注册表。插件 1.2.5 在这个版本上仍能加载，但无法正确识别名册工具和异步参数，导致首次委派可以跳过名册检查，提示里还会要求传 `run_in_background`。从 1.2.6 开始，插件按宿主提供的接口调用 `ctx.tools.schemas(agent)` 或 `ctx.tools.getAll(agent)`，用同一份会话工具列表检查委派顺序并生成提示。
 
 从本地 checkout 执行上面的 `node scripts/verify-host.cjs`，或显式指定桌面程序：
 
@@ -159,7 +163,13 @@ node scripts/verify-host.cjs  # Windows 自动定位 PATH 中 dsh.cmd 所属桌�
 node scripts/verify-host.cjs "C:\Users\<用户名>\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe"
 ```
 
-其他平台可用 `node scripts/verify-host.cjs --runtime <含 package.json 和 node_modules 的已安装 dsh 目录>`。脚本为三个 preset 各建独立会话，检查委派、名册、等待工具和选模参数，再通过宿主真实的工具执行器与进程内子 Agent 跑一次调研：确认启动回执不落盘、完成事件才生成能力表。模型输出使用本地固定夹具，不需要 API key，也不验证真实联网调研质量；临时 home 与会话在结束后清理。等待工具的放行另由契约测试覆盖。
+如果有解包的宿主，可用 `node scripts/verify-host.cjs --runtime <含 package.json 和 node_modules 的宿主目录>`。脚本使用宿主自己的加载器解析 YAML，在临时 `DSH_HOME` 中为三个预设分别创建会话和空缓存。它通过真实的父子 Agent 执行以下检查。
+
+1. 确认工具没有缺失或重复注册，提示包含 `wait_agent`，没有要求传 `run_in_background`。未查名册就委派时应被拒绝。
+2. 查出供应商和两个模型，指定与父会话不同的模型启动侦察。侦察期间再派任务应被拒绝，能力表仍未写入。
+3. 子会话调用 `web_search`，父会话调用 `list_agents` 和 `wait_agent`。确认父会话收到最终答复，缓存生成两条模型记录，再次装配提示时能读到能力表。
+
+三个预设各输出一行 `PASS`，最后应看到 `PASS DSH <版本>: all three presets`。模型和搜索均使用本地模拟服务，无需 API key。脚本不验证桌面界面或真实联网调研质量。
 
 桌面复验时将插件安装指向修复后的本地 checkout，重启并分别新建三个预设的会话。先确认 `subagent` 的参数包含 `provider` / `model` / `reasoning_effort`，且不含 `run_in_background`；再请求一次需委派的小任务，确认可以查名册、启动侦察、等完成通知、生成能力表，并继续后续委派。已有缓存可在该新会话用 `/outsourcing-models-init` 重置。
 

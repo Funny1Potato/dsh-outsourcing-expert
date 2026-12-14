@@ -1,5 +1,5 @@
 /**
- * 契约测试：钉住本插件与 dsh 0.2.0-rc.2 的接口形状，以及拦截/放行/纪律段的行为。
+ * 契约测试覆盖 DSH 0.2.x 和 0.3.x 的工具接口，以及拦截、放行和提示段的行为。
  *
  * 不依赖宿主：用一个记录型 ctx 桩，直接把 apply 接上去，检查它注册了什么、
  * 返回值符不符合契约。跑法：`npm test`（即 node --test）。
@@ -43,7 +43,7 @@ after(() => {
  * 读写的——不隔离的话测试会去读真机上的 `~/.dsh/outsourcing-expert/models.json`。
  */
 function mount(config, options = {}) {
-  const { exposeBackgroundFlag = true, exposeRosterTool = true, toolNames } = options
+  const { exposeBackgroundFlag = true, exposeRosterTool = true, toolNames, toolApi = 'schemas' } = options
   const listeners = []
   const sections = []
   const tools = []
@@ -53,24 +53,20 @@ function mount(config, options = {}) {
   const children = new Map()
   const storeDir = mkdtempSync(join(tmpdir(), 'dsh-outsourcing-expert-test-'))
   TEMP_DIRS.push(storeDir)
-  const delegationSchema = (schemaName) => ({
-    name: schemaName,
-    parameters: { properties: exposeBackgroundFlag ? { run_in_background: {} } : {} },
-  })
+  const toolDefinition = (name) => {
+    let properties = {}
+    if (exposeBackgroundFlag && ['subagent', 'subagent_fork'].includes(name)) properties = { run_in_background: {} }
+    else if (name === 'subagent') properties = { provider: {}, model: {}, reasoning_effort: {} }
+    return { name, parameters: { properties } }
+  }
+  const defaultNames = ['subagent', 'subagent_fork']
+  if (exposeRosterTool) defaultNames.push('list_subagent_models')
   const ctx = {
     on: (eventName, listener) => listeners.push({ eventName, listener }),
     systemPrompt: { section: (section) => sections.push(section) },
     tools: {
       register: (definition) => tools.push(definition),
-      schemas: (agent) => (agent === undefined
-        ? []
-        : toolNames !== undefined
-          ? toolNames.map(delegationSchema)
-          : [
-            delegationSchema('subagent'),
-            delegationSchema('subagent_fork'),
-            ...exposeRosterTool ? [{ name: 'list_subagent_models', parameters: { properties: {} } }] : [],
-          ]),
+      [toolApi]: (agent) => agent === undefined ? [] : (toolNames ?? defaultNames).map(toolDefinition),
     },
     get: (key) => {
       // 命令系统是可选的：插件挂得上就该注册 `/outsourcing-models`，取不到也不该崩。
@@ -634,37 +630,66 @@ test('顺序纪律的兜底与边界', async () => {
   assert.equal(await loose.listener('tools/pre-execute')(exec('subagent', 0, {}), next), ALLOWED)
 })
 
-for (const config of [{}, { reverseHiring: true }, { mode: 'leader' }]) {
-  test(`0.2.2-rc.3 异步侦察：启动回执不落盘，完成通知才建表（${JSON.stringify(config)}）`, async () => {
-    const mounted = mount(config, {
-      exposeBackgroundFlag: false,
-      toolNames: ['subagent', 'subagent_fork', 'list_subagent_models', 'wait_agent'],
+for (const toolApi of ['schemas', 'getAll']) {
+  for (const config of [{}, { reverseHiring: true }, { mode: 'leader' }]) {
+    test(`tools.${toolApi} 异步侦察：启动回执不落盘，完成通知才建表（${JSON.stringify(config)}）`, async () => {
+      const mounted = mount(config, {
+        toolApi,
+        exposeBackgroundFlag: false,
+        toolNames: ['subagent', 'subagent_fork', 'list_subagent_models', 'wait_agent'],
+      })
+      const pre = mounted.listener('tools/pre-execute')
+      const post = mounted.listener('tools/post-execute')
+      const recon = exec('subagent', 0, { description: 'deepseek-account/deepseek-v4-pro：调研', provider: 'deepseek-account', model: 'deepseek-v4-pro' })
+      const prompt = mounted.sections[0].text({ agent: recon.agent })
+      assert.ok(!prompt.includes('run_in_background'), '异步工具不能再要求传已移除的参数')
+      assert.match(prompt, /完成通知/)
+      assert.match(prompt, /wait_agent/)
+      if (config.mode !== 'leader') assert.match(prompt, /选定后要显式传给 `subagent`/)
+      const early = await pre(recon, next)
+      assert.equal(early.kind, 'deny', '仍然先查名册')
+      assert.match(early.reason, /list_subagent_models/)
+      await readRoster(pre)
+      await feedRoster(post)
+      assert.equal(await pre(recon, next), ALLOWED)
+      const info = { id: 'scout-child', parentSessionId: recon.agent.id, runId: 'recon-run' }
+      mounted.listener('subagent/start')(info)
+      await post(recon, { isError: false, value: { kind: 'activation', name: 'scout' }, content: [{ type: 'text', text: 'started subagent scout' }] }, nextPost)
+      assert.ok(!existsSync(cacheFile(mounted.storeDir)), '启动回执不能写成能力表')
+      const pending = await pre(exec('subagent_fork'), next)
+      assert.equal(pending.kind, 'deny', '侦察完成前不能派业务任务')
+      assert.match(pending.reason, /wait_agent/)
+      await mounted.listener('agent/pre-step')({ agent: recon.agent }, next)
+      assert.equal((await pre(exec('subagent_fork'), next)).kind, 'deny', '下一步也不能把异步侦察当成已结束')
+      assert.equal(await pre(exec('wait_agent'), next), ALLOWED, '领导必须能等待结果')
+      mounted.listener('subagent/end')({ ...info, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: CAPABILITY_TABLE }] })
+      assert.ok(existsSync(cacheFile(mounted.storeDir)), '真实完成结果应落盘')
+      assert.equal(await pre(exec('subagent_fork'), next), ALLOWED, '建表后恢复正常并行委派')
+      const cached = mounted.sections[0].text({ scope: recon.agent })
+      assert.match(cached, /本机缓存的能力表/)
+      assert.doesNotMatch(cached, /run_in_background/)
     })
-    const pre = mounted.listener('tools/pre-execute')
-    const post = mounted.listener('tools/post-execute')
-    const recon = exec('subagent', 0, { description: 'deepseek-account/deepseek-v4-pro：调研', provider: 'deepseek-account', model: 'deepseek-v4-pro' })
-    const prompt = mounted.sections[0].text({ agent: recon.agent })
-    assert.ok(!prompt.includes('run_in_background'), '异步工具不能再要求传已移除的参数')
-    assert.match(prompt, /完成通知/)
-    assert.match(prompt, /wait_agent/)
-    assert.equal((await pre(recon, next)).kind, 'deny', '仍然先查名册')
-    await readRoster(pre)
-    await feedRoster(post)
-    assert.equal(await pre(recon, next), ALLOWED)
-    const info = { id: 'scout-child', parentSessionId: recon.agent.id, runId: 'recon-run' }
-    mounted.listener('subagent/start')(info)
-    await post(recon, { isError: false, value: { kind: 'activation', name: 'scout' }, content: [{ type: 'text', text: 'started subagent scout' }] }, nextPost)
-    assert.ok(!existsSync(cacheFile(mounted.storeDir)), '启动回执不能写成能力表')
-    assert.equal((await pre(exec('subagent_fork'), next)).kind, 'deny', '侦察完成前不能派业务任务')
-    await mounted.listener('agent/pre-step')({ agent: recon.agent }, next)
-    assert.equal((await pre(exec('subagent_fork'), next)).kind, 'deny', '下一步也不能把异步侦察当成已结束')
-    assert.equal(await pre(exec('wait_agent'), next), ALLOWED, '领导必须能等待结果')
-    mounted.listener('subagent/end')({ ...info, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: CAPABILITY_TABLE }] })
-    assert.ok(existsSync(cacheFile(mounted.storeDir)), '真实完成结果应落盘')
-    assert.equal(await pre(exec('subagent_fork'), next), ALLOWED, '建表后恢复正常并行委派')
-    assert.match(mounted.sections[0].text({ agent: recon.agent }), /本机缓存的能力表/)
-  })
+  }
 }
+
+test('getAll 按当前可见工具更新提示和委派检查，区分缺少工具和未开放选模', async () => {
+  const toolNames = ['subagent_fork']
+  const { listener, sections } = mount({}, { toolApi: 'getAll', exposeBackgroundFlag: false, toolNames })
+  const request = exec('subagent_fork')
+  const prompt = () => sections[0].text({ scope: request.agent })
+  const pre = listener('tools/pre-execute')
+  assert.match(prompt(), /该工具未开放子级选模/)
+  assert.doesNotMatch(prompt(), /`subagent`|wait_agent|run_in_background/)
+  assert.match((await pre(exec('read'), next)).reason, /`subagent_fork`/)
+
+  toolNames.length = 0
+  assert.match(prompt(), /委派工具不可用/)
+  toolNames.push('subagent_fork', 'list_subagent_models')
+  assert.equal((await pre(request, next)).kind, 'deny')
+  toolNames.pop()
+  assert.equal(await pre(request, next), ALLOWED)
+  assert.doesNotMatch((await pre(request, next)).reason, /wait_agent/)
+})
 
 test('异步侦察启动失败后可以重试，不会永久锁住领导', async () => {
   const mounted = mount({}, { exposeBackgroundFlag: false })

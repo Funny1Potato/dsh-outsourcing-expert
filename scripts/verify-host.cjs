@@ -8,111 +8,188 @@ const { spawnSync } = require('node:child_process')
 const { pathToFileURL } = require('node:url')
 
 const presetIds = ['outsourcing-expert', 'outsourcing-expert-reverse', 'leader']
+const models = ['test-model', 'other-model']
 const table = '| provider/model | 能力档位 | 擅长什么 | 不适合什么 | 来源 |\n'
   + '| --- | --- | --- | --- | --- |\n'
   + '| fixture/test-model | 代码专精 | 写代码 | 多模态 | 测试夹具 |\n'
   + '| fixture/other-model | 轻量快速 | 总结 | 复杂推理 | 测试夹具 |'
 
+const scout = {
+  name: 'scout', description: 'fixture/other-model：调研模型', prompt: 'Return the fixture capability table.',
+  provider: 'fixture', model: 'other-model',
+}
+const parentCalls = [
+  ['early', 'subagent', scout],
+  ['providers', 'list_subagent_models', {}],
+  ['models', 'list_subagent_models', { provider: 'fixture' }],
+  ['start', 'subagent', scout],
+  ['pending', 'subagent_fork', { description: 'Wait for scouting', prompt: 'Still busy?' }],
+  ['agents', 'list_agents', {}],
+  ['wait', 'wait_agent', { timeout_ms: 10000 }],
+]
+const childCalls = [['search', 'web_search', { queries: ['fixture model capabilities'] }]]
+
+function textOf(message) {
+  return message.content.map(block => block.text).join('\n')
+}
+
+function checkResult(messages, id, expected, isError = false) {
+  const result = messages.find(message => message.role === 'tool' && message.toolCallId === id)
+  assert.ok(result, `Missing tool result: ${id}`)
+  assert.equal(result.isError, isError, `${id}: ${textOf(result)}`)
+  assert.match(textOf(result), expected, id)
+}
+
+// Drive both real agent loops with deterministic calls, including the two denied delegations.
+function fixtureAdapter(LlmAdapter, store) {
+  class FixtureAdapter extends LlmAdapter {
+    release = Promise.withResolvers()
+
+    async listModels(provider) { return models.map(id => ({ provider, id, name: id })) }
+    async *stream({ model, messages, tools }) {
+      const child = model === 'other-model'
+      const calls = child ? childCalls : parentCalls
+      const step = messages.filter(message => message.role === 'tool').length
+      const call = calls[step]
+      if (child) this.childMessages = messages
+      if (call) {
+        const [id, name, args] = call
+        assert.ok(tools.some(tool => tool.name === name), `${name} unavailable`)
+        if (id === 'wait') {
+          this.cachedBeforeWait = fs.existsSync(store)
+          this.release.resolve()
+        }
+        yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: JSON.stringify(args) }
+      } else {
+        // Keep the scout running until the parent has observed its receipt and tried a second call.
+        if (child) await this.release.promise
+        yield { type: 'text-delta', index: 0, text: child ? table : 'Done' }
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  return new FixtureAdapter()
+}
+
+async function verifyPreset(ctx, id, scratch, { LlmAdapter, createUserMessage }) {
+  assert.equal((await ctx.agentPresets.resolve(id)).broken, undefined, `${id} failed to mount`)
+  const store = path.join(scratch, id, 'models.json')
+  const adapter = fixtureAdapter(LlmAdapter, store)
+  const unregister = ctx.llm.registerAdapter(['fixture'], adapter)
+  let handle, timeout
+  try {
+    handle = await ctx.agents.create({
+      sessionId: `verify-${id}`,
+      meta: { cwd: scratch },
+      agentOptions: { provider: 'fixture', model: 'test-model' },
+      setup: async child => { await ctx.agentPresets.mount(child, id) },
+    })
+    const agent = handle.agent
+    const assemble = () => ctx.systemPrompt.assemble({ agent, scope: agent, session: agent.session })
+    const discipline = assembly => assembly.sections.find(section => section.name === 'outsourcing-expert:discipline')?.text
+    const initial = await assemble()
+    const { tools } = initial
+    for (const name of ['subagent', 'subagent_fork', 'list_subagent_models', 'list_agents', 'wait_agent']) {
+      assert.equal(tools.filter(tool => tool.name === name).length, 1, `${id}: ${name} missing or duplicated`)
+    }
+    const params = tools.find(tool => tool.name === 'subagent').parameters.properties
+    for (const key of ['provider', 'model', 'reasoning_effort']) assert.ok(params[key], `${id}: ${key} missing`)
+    assert.equal(params.run_in_background, undefined, 'This check expects the asynchronous delegation API')
+    const prompt = discipline(initial)
+    assert.doesNotMatch(prompt, /run_in_background/)
+    assert.match(prompt, /完成通知/)
+    assert.match(prompt, /wait_agent/)
+
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Run fixture' }] }))
+    await Promise.race([
+      agent.whenIdle(),
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(`${id}: agent did not finish`)), 15000)
+      }),
+    ])
+    const messages = agent.session.deriveMessages()
+    checkResult(messages, 'early', /list_subagent_models/, true)
+    checkResult(messages, 'providers', /fixture/)
+    checkResult(messages, 'models', /fixture\/test-model[\s\S]*fixture\/other-model/)
+    checkResult(messages, 'start', /started subagent/)
+    checkResult(messages, 'pending', /尚未完成.*wait_agent/, true)
+    checkResult(messages, 'agents', /scout/)
+    checkResult(messages, 'wait', /"timedOut":\s*false/)
+    assert.equal(adapter.cachedBeforeWait, false, 'Activation receipt must not be cached')
+    assert.ok(adapter.childMessages, `${id}: selected child model was never called`)
+    checkResult(adapter.childMessages, 'search', /fixture-search-result/)
+    assert.ok(messages.some(message => message.role === 'user' && textOf(message).includes('测试夹具')),
+      `${id}: parent did not receive the scout's answer`)
+    assert.equal(JSON.parse(fs.readFileSync(store, 'utf8')).models.length, 2)
+    const cached = discipline(await assemble())
+    assert.match(cached, /fixture\/other-model/)
+    assert.doesNotMatch(cached, /run_in_background/)
+    console.log(`PASS ${id}: mounted, roster enforced, model selected, search, wait, completion and cache verified`)
+  } finally {
+    clearTimeout(timeout)
+    adapter.release.resolve()
+    await handle?.dispose()
+    unregister()
+  }
+}
+
 async function verify(runtime) {
   const scratchRoot = path.resolve(os.tmpdir())
   const scratch = fs.mkdtempSync(path.join(scratchRoot, 'dsh-preset-verify-'))
-  // Set before importing the runtime; no user profile, sessions or credentials are read.
+  // Keep the test profile, sessions and host scratch files out of the user's DSH home.
   process.env.DSH_HOME = path.join(scratch, 'home')
+  process.env.DSH_TELEMETRY_DISABLED = '1'
+  process.env.TEMP = process.env.TMP = process.env.TMPDIR = scratch
   const req = createRequire(path.join(runtime, 'package.json'))
   const host = name => import(pathToFileURL(req.resolve(name)).href)
   let ctx
   try {
-    const { boot } = await host('@deepseek-ai/dsh-app-boot')
-    const { entryListSchema } = await host('@deepseek-ai/cordis-plugin-include')
-    const { LlmAdapter } = await host('@deepseek-ai/dsh-llm')
-    const yaml = req('js-yaml')
-    const readYaml = file => yaml.load(fs.readFileSync(file, 'utf8'), { schema: entryListSchema })
+    const { boot, loadOverlayPatches } = await host('@deepseek-ai/dsh-app-boot')
+    const llm = await host('@deepseek-ai/dsh-llm')
+    // Let each host parse its own !!js tags. DSH 0.3's Cordis no longer exports entryListSchema.
+    const readPatches = dir => loadOverlayPatches('preset-verify', path.join(dir, 'cordis.patch.yml'))
     const baseDir = path.dirname(req.resolve('@deepseek-ai/dsh-base/package.json'))
-    const base = readYaml(path.join(baseDir, 'cordis.patch.yml')).flatMap(patch => patch.insert ?? [])
-    base.push({ id: 'verify-presets', name: '@deepseek-ai/dsh-agent-preset-registry', config: { default: presetIds[0] } })
+    const base = readPatches(baseDir)
     const pluginDir = path.resolve(__dirname, '..')
-    const patches = readYaml(path.join(pluginDir, 'cordis.patch.yml'))
+    const patches = readPatches(pluginDir)
     // Resolve the same modules from the installed host, without installing into a live profile.
-    const localize = value => {
+    const localize = (value, presetId) => {
       if (!value || typeof value !== 'object') return
+      if (value.name === '@deepseek-ai/dsh-agent-preset') presetId = value.config.id
       if (value.name === 'dsh-outsourcing-expert') {
         value.name = pathToFileURL(path.join(pluginDir, 'src/index.js')).href
-        value.config.storeDir = path.join(scratch, value.id)
+        assert.ok(presetIds.includes(presetId))
+        value.config.storeDir = path.join(scratch, presetId)
       } else if (typeof value.name === 'string' && value.name.startsWith('@deepseek-ai/')) {
         value.name = pathToFileURL(req.resolve(value.name)).href
       }
-      for (const child of Object.values(value)) localize(child)
+      for (const child of Object.values(value)) localize(child, presetId)
     }
     localize(patches)
     const config = path.join(scratch, 'cordis.yml')
-    fs.writeFileSync(config, yaml.dump(base, { schema: entryListSchema }))
-    ctx = await boot('preset-verify', config, patches, undefined, pathToFileURL(runtime + path.sep).href)
-    let release
-    let completed = 0
-    class FixtureAdapter extends LlmAdapter {
-      async listModels() { return ['test-model', 'other-model'].map(id => ({ id, name: id })) }
-      async *stream(options) {
-        await new Promise((resolve, reject) => {
-          const abort = () => { reject(options.signal.reason) }
-          release = () => { options.signal.removeEventListener('abort', abort); resolve() }
-          if (options.signal.aborted) abort()
-          else options.signal.addEventListener('abort', abort, { once: true })
-        })
-        yield { type: 'block-start', index: 0, blockType: 'text' }
-        yield { type: 'text-delta', index: 0, text: table }
-        yield { type: 'block-end', index: 0, block: { type: 'text', text: table } }
-        yield { type: 'finish', reason: { kind: 'stop' } }
-        completed++
-      }
-    }
-    ctx.llm.registerAdapter(['fixture'], new FixtureAdapter())
-    let callId = 0
-    for (const id of presetIds) {
-      assert.equal((await ctx.agentPresets.resolve(id)).broken, undefined, `${id} failed to mount`)
-      const handle = await ctx.agents.create({
-        sessionId: `verify-${id}`,
-        meta: { cwd: scratch },
-        agentOptions: { provider: 'fixture', model: 'test-model' },
-        setup: async child => { await ctx.agentPresets.mount(child, id) },
-      })
-      try {
-        const agent = handle.agent
-        const schemas = ctx.tools.schemas(agent)
-        for (const name of ['subagent', 'subagent_fork', 'list_subagent_models', 'list_agents', 'wait_agent']) {
-          assert.equal(schemas.filter(schema => schema.name === name).length, 1, `${id}: ${name} missing or duplicated`)
-        }
-        const params = schemas.find(schema => schema.name === 'subagent').parameters.properties
-        for (const key of ['provider', 'model', 'reasoning_effort']) assert.ok(params[key], `${id}: ${key} missing`)
-        assert.equal(params.run_in_background, undefined, 'This check expects the asynchronous delegation API')
-        const call = async (name, args = {}) => {
-          const batch = await ctx.tools.execute({
-            agent, signal: AbortSignal.timeout(10000),
-            calls: [{ type: 'tool-call', id: `verify-call-${++callId}`, name, arguments: JSON.stringify(args) }],
-          })
-          return batch
-        }
-        await call('list_subagent_models')
-        const result = await call('subagent', {
-          description: 'fixture/test-model：调研模型', prompt: 'Return the fixture capability table.',
-          provider: 'fixture', model: 'test-model',
-        })
-        assert.match(JSON.stringify(result), /started subagent/, `${id}: delegation failed: ${JSON.stringify(result)}`)
-        const store = path.join(scratch, id === 'leader' ? 'outsourcing-expert-leader' : id, 'models.json')
-        assert.equal(fs.existsSync(store), false, 'Activation receipt must not be cached')
-        // Wait for fixture dispatch to begin, then release a real child-loop completion.
-        const deadline = Date.now() + 8000
-        while (release === undefined && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
-        assert.ok(release, `${id}: child model was never called`)
-        const finish = release
-        release = undefined
-        finish()
-        while (!fs.existsSync(store) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
-        assert.ok(fs.existsSync(store), `${id}: completion did not populate the capability cache`)
-        assert.ok(JSON.parse(fs.readFileSync(store, 'utf8')).models.length >= 2)
-        console.log(`PASS ${id}: mounted, model selection enabled, asynchronous child completed and cached`)
-      } finally { await handle.dispose() }
-    }
-    assert.equal(completed, 3)
+    fs.writeFileSync(config, '[]\n')
+    const layers = [
+      ...base,
+      // Require the preset to supply its own tools, as in the Web and Desktop profiles.
+      ...['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'tool-web']
+        .map(id => ({ id, disabled: true })),
+      { id: 'session-title-llm', disabled: true },
+      { id: 'web', config: { searchProvider: 'fixture', fetchProvider: 'http' } },
+      { insert: [
+        { id: 'verify-presets', name: '@deepseek-ai/dsh-agent-preset-registry', config: { default: presetIds[0] } },
+        {
+          id: 'verify-models', name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings',
+          config: { enabled: true, allowedModels: models.map(model => ({ provider: 'fixture', model })) },
+        },
+      ] },
+      ...patches,
+    ]
+    ctx = await boot('preset-verify', config, layers, undefined, pathToFileURL(runtime + path.sep).href)
+    ctx.web.registerSearchProvider({
+      id: 'fixture', available: () => true,
+      async search() { return { content: 'fixture-search-result', sources: [], truncated: false } },
+    })
+    for (const id of presetIds) await verifyPreset(ctx, id, scratch, llm)
     console.log(`PASS DSH ${JSON.parse(fs.readFileSync(req.resolve('@deepseek-ai/dsh-tool-subagent/package.json'), 'utf8')).version}: all three presets`)
   } finally {
     try { await ctx?.fiber.dispose() } finally {

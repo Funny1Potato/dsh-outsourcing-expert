@@ -20,11 +20,11 @@
  * 所以侦察结果会由本插件自动写到 `<DSH_HOME>/outsourcing-expert/models.json`，之后所有会话
  * 直接把表内联进提示段用，不再侦察。缓存存在时：
  *   - 提示段换成「直接用表」的版本（附上表正文）；
- *   - 代码里的「先查名册」「第一条必须前台」两道门随之取消——它们只为保证侦察真的发生。
+ *   - 省去「先查名册」「等侦察完成」两个步骤。
  * 表**只在空的时候写**，永不自动覆盖：想换新表就删文件或跑 `/outsourcing-models-clear`
  * （要连当前会话一起重来，用 `/outsourcing-models-init`）。
  *
- * 当前预设以 dsh 0.2.2-rc.3 为验证基准：委派异步返回名称，最终回答从 subagent/end 接收。
+ * DSH 0.2.2-rc.3 和 0.3.0-rc.1 的委派异步返回名称，最终回答从 subagent/end 接收。
  * 旧版暴露 run_in_background 的工具仍按其 schema 使用前台协议。基础插件契约：
  *
  *   - 插件模块必须具名导出 `name` / `inject` / `apply(ctx, config)`。配置由 apply
@@ -33,9 +33,7 @@
  *   - 入口模块必须是 ESM：package.json 的 `"type": "module"`（或入口用 `.mjs`）。缺了它，
  *     Node 按 CommonJS 解析 `export` 会直接 SyntaxError，该行既不挂载、也不会大声报错。
  *   - `systemPrompt.section({ name, order, text })` —— 字段名是 `text`，不是 `content`；
- *     `text` 是函数时**每次装配都会重新求值**（所以缓存能随文件变化），但它拿到的
- *     `AssembleContext` 只有 `{ scope?, signal? }`：**没有会话、没有工作区**。这就是缓存
- *     只能是机器级全局一份的原因（模型能力本来也与工作区无关）。
+ *     每次装配都会重新求值，按当前 Agent 的可见工具与共享能力表生成提示。
  *   - 该段必须标 `interpolate: false`：宿主对 `{{变量}}` 是严格的，源码注释原话是
  *     *"Malformed, unknown, or undefined references in other sections throw"*——缓存正文是
  *     模型写的，里面出现 `{{model}}` 这类字面量就会**打断整轮装配**。
@@ -181,11 +179,8 @@ function selectionReason(reverse) {
 /**
  * 这个会话到底该点哪个委派工具的名字。
  *
- * 各 preset 的工具集不同——用户的 `leader` preset **只注册了 `subagent_fork`，没有 `subagent`**；
- * 提示里点名一个不存在的工具，模型就会直接去调它，宿主回 `ToolNotFoundError: unknown tool
- * "subagent"`（2026-10-02 真机日志实测）。所以提示里只提真实存在的那个。
- * @param {Set<string> | undefined} available - 本会话工具名；undefined 表示拿不到（此时不做过滤）
- * @returns {{ main: string, hint: string }}
+ * 部分组合只挂载 subagent_fork，提示里只提本会话可用的工具。
+ * @param {Map<string, object | undefined> | undefined} available - 工具名到参数定义的映射
  */
 function delegationNaming(available) {
   const has = (tool) => available === undefined || available.has(tool)
@@ -672,8 +667,7 @@ ${escalateOnFailure
 
 /** 还没有缓存时的「用人」部分：先侦察，再派活。 */
 function reconPlan(reverse, escalateOnFailure, naming) {
-  // 名册工具不一定存在（leader preset 就没有）：那时候不能叫它去查名册，否则又是一次
-  // 「unknown tool」。代码里的那道门也会跟着自动让开（hasTool 检查）。
+  // 没有名册工具时，提示和委派检查都跳过查名册这一步。
   const gateRoster = naming.roster
     ? '1. **先查名册**：还没调过 \`list_subagent_models\` 就发第一条委派，会被拒绝——名册是侦察\n   的前提，也是你之后贴给侦察兵的清单。'
     : '1. **本 preset 没有 \`list_subagent_models\`**：跳过查名册，直接用你已知的模型名当清单。'
@@ -776,7 +770,7 @@ ${retry}你自己无法核验的部分（读文件、跑命令）只能靠「再
 function leaderTable(cache, naming) {
   if (cache === undefined) {
     // 名册工具不一定存在（某些 preset 组合没有）：没有时不能用它来发现模型，只能靠
-    // 侦察兵用已知模型名建表（代码里的那道门也会自动让开，见 hasTool 检查）。
+    // 侦察兵用已知模型名建表。
     const roster = naming.roster
       ? '1. 调 \`list_subagent_models\` 拿名册（**参数整个省略**——写成空字符串会被拒；无参数 → 已授权\n'
         + '   的 provider 列表，再按 provider 逐个查它公布的模型），把**完整清单**抄下来（provider 名\n'
@@ -885,17 +879,9 @@ export function apply(ctx, config = {}) {
   const readCache = () => (cacheEnabled ? store.read() : undefined)
 
   // --- 1. 硬拦截 + 顺序纪律 ----------------------------------------------
-  // 顺序纪律是实测逼出来的：`subagent` 在 continuable 实例上**默认后台运行**，光在提示里
-  // 写「第一轮必须传 run_in_background: false」照样会被无视——模型会把侦查和干活在同一轮
-  // 里一起发出去，等不到能力表。这里用两道状态把它兜死（都只按发起方 agent 记）：
-  //   ① 缓存为空时，第一条委派必须是**前台等结果**（那一条就是第一轮侦查）；
-  //   ② 缓存为空时，还没查过名册（`list_subagent_models`）之前不许委派——否则模型会直接
-  //      派活，侦察永远不发生，缓存也就永远是空的；
-  //   ③ 有前台委派在飞时，不许再派下一条（后台委派不受这条限制，所以「并行优先」照旧）。
-  // 缓存存在时 ①② 自动取消：那时没有侦察要做，第一条委派可以是后台并行的。
-  // 置位/清位只用「同一调用的 pre-execute / post-execute 配对」——post-execute 连抛错的
-  // 工具都会收到；再加 agent/pre-step 兜底：新的一步开始就说明上一轮已结束、不可能还有
-  // 前台调用在飞。两道保险合起来保证不会把领导永久锁死。
+  // 缓存为空时先查名册，侦察完成后才能继续委派。按发起方区分状态。
+  // 旧工具要求首轮前台执行，post-execute 或下一步清理前台状态。
+  // 异步工具返回启动回执后仍须等对应的 subagent/end，不能在下一步提前解除限制。
   const delegatedOnce = new Set()
   const foregroundInFlight = new Set()
   /** 已经调过名册工具的发起方（缓存为空时的那道门）。 */
@@ -938,35 +924,18 @@ export function apply(ctx, config = {}) {
     return claim
   }
 
-  /** 本会话真实存在的工具名集合；拿不到就返回 undefined（此时提示不做过滤，宁可多列）。 */
+  /** 每次按 Agent 查询一次，同一次检查用同一份工具名和参数，避免跨会话复用。 */
   const availableTools = (agent) => {
     if (agent === undefined) return undefined
     try {
-      const names = ctx.tools.schemas(agent)
-        .map(schema => schema?.name)
-        .filter(name => typeof name === 'string' && name !== '')
-      return new Set(names)
-    } catch {
+      // 0.2.x 返回模型可见的 schema，0.3.x 从当前作用域的工具注册表读取定义。
+      const tools = typeof ctx.tools.schemas === 'function'
+        ? ctx.tools.schemas(agent)
+        : ctx.tools.getAll(agent)
+      return new Map(tools.map(tool => [tool.name, tool.parameters?.properties]))
+    } catch (error) {
+      ctx.logger?.debug?.(`outsourcing-expert: 无法读取会话工具列表：${String(error)}`)
       return undefined
-    }
-  }
-
-  /** 某个工具在当前 preset 的 schema 里有没有（用它判断「这组合里到底有没有这个工具」）。 */
-  const hasTool = (agent, toolName) => {
-    try {
-      return ctx.tools.schemas(agent).some(candidate => candidate?.name === toolName)
-    } catch {
-      return false
-    }
-  }
-
-  /** 这个委派工具在当前 preset 的 schema 里是否暴露 `run_in_background`（没暴露就无从要求前台）。 */
-  const supportsBackgroundFlag = (agent, toolName) => {
-    try {
-      const schema = ctx.tools.schemas(agent).find(candidate => candidate?.name === toolName)
-      return schema?.parameters?.properties?.run_in_background !== undefined
-    } catch {
-      return false
     }
   }
 
@@ -1092,7 +1061,8 @@ export function apply(ctx, config = {}) {
 
     if (leader && DELEGATION_TOOLS.has(toolName)) {
       const id = agent.id
-      const backgroundFlag = supportsBackgroundFlag(agent, toolName)
+      const available = availableTools(agent)
+      const backgroundFlag = available?.get(toolName)?.run_in_background !== undefined
       // 这一条之前是否必须先做侦察：缓存开着且还没有表时要做；缓存整个关掉时按老行为
       // 「每个会话各自侦察一次」也要做（否则关掉缓存就等于把两道门也一起关了）。
       const needsRecon = cacheEnabled ? readCache() === undefined : true
@@ -1102,10 +1072,10 @@ export function apply(ctx, config = {}) {
         return {
           kind: 'deny',
           reason: `【${modeLabel}】侦察子智能体尚未完成，启动回执不是能力表。先等完成通知，再派业务任务。`
-            + waitingAdvice({ wait: hasTool(agent, 'wait_agent') }),
+            + waitingAdvice({ wait: available?.has('wait_agent') }),
         }
       }
-      if (needsRecon && first && !rosterRead.has(id) && hasTool(agent, ROSTER_TOOL)) {
+      if (needsRecon && first && !rosterRead.has(id) && available?.has(ROSTER_TOOL)) {
         return {
           kind: 'deny',
           reason: `【${modeLabel}】本机还没有模型能力表缓存，而你还没查过名册：先调 `
@@ -1172,7 +1142,9 @@ export function apply(ctx, config = {}) {
     }
 
     // 旧版前台工具的最终回答在工具结果里；新版启动回执不消费侦察标记，等 subagent/end。
-    if (agent !== undefined && delegation && !isSubagent(agent) && supportsBackgroundFlag(agent, exec.name)) {
+    const leaderDelegation = agent !== undefined && delegation && !isSubagent(agent)
+    const backgroundFlag = leaderDelegation && availableTools(agent)?.get(exec.name)?.run_in_background !== undefined
+    if (backgroundFlag) {
       finishRecon(agent.id, reconPending.get(agent.id), result)
     }
 
@@ -1181,9 +1153,9 @@ export function apply(ctx, config = {}) {
     if (result?.isError === true) {
       // 这条委派没跑起来（参数不合法、被别的策略拒了…）：把它的待认领项丢掉，否则下一件
       // 子会话会张冠李戴（实测踩过：失败的前台委派把任务安到了别的子会话头上）。
-      if (agent !== undefined && !isSubagent(agent)) {
+      if (leaderDelegation) {
         claimDelegation(agent.id)
-        if (!supportsBackgroundFlag(agent, exec.name)
+        if (!backgroundFlag
           && ![...reconChildren.values()].some(recon => recon.parentId === agent.id)) {
           reconInFlight.delete(agent.id)
           reconPending.delete(agent.id)
@@ -1218,11 +1190,9 @@ export function apply(ctx, config = {}) {
       // 直接去调它，宿主回 `ToolNotFoundError: unknown tool "subagent"`（真机实测）。
       const available = availableTools(agent)
       const naming = delegationNaming(available)
+      const parameters = available?.get(naming.main)
       naming.asynchronous = available !== undefined && naming.main !== undefined
-        && !supportsBackgroundFlag(agent, naming.main)
-      const parameters = naming.asynchronous
-        ? ctx.tools.schemas(agent).find(schema => schema.name === naming.main)?.parameters?.properties
-        : undefined
+        && parameters?.run_in_background === undefined
       naming.modelSelection = !naming.asynchronous || (parameters?.provider !== undefined && parameters?.model !== undefined)
       const listed = available === undefined
         ? [...allowTools]
