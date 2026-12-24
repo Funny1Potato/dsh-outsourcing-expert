@@ -117,7 +117,7 @@ dsh plugin --profile <profile> add link:<本目录绝对路径>
 
 Desktop 端走界面最省事（**插件 → 添加插件**，填包名 `dsh-outsourcing-expert`，或 GitHub 名、本地目录绝对路径、`link:<路径>`）；要用命令行管 `desktop` profile，得用桌面端**自带的那份** `dsh`（`where dsh` 里排第一的那个），别的 dsh 安装会被拒（`profile "desktop" is managed exclusively by the Electron application`）。装完后**新建会话**，在 preset 选择里选「外包高手」「外包高手（独具慧眼）」或「领导模式」。
 
-插件 1.2.6 已在 **DSH 0.2.2-rc.3 和 0.3.0-rc.1** 上验证。升级后请重启 DSH 并新建会话，无需修改预设配置。
+插件 1.2.7 已在 **DSH 0.2.2-rc.3、0.3.0-rc.1、0.3.0-rc.4 和 0.4.0-alpha.1** 上验证。升级后请重启 DSH 并新建会话，无需修改预设配置。
 
 persona 文案里只使用宿主注册过的 `{{model}}` / `{{provider}}`。宿主严格解析提示词，引用未注册的变量会让整轮直接抛 `unknown prompt variable`（1.2.3 及更早的版本在这里留了一句 0.1.x 时代的 `{{cwd}}`，导致三份 preset 全部发不出消息，见 [issue #1](https://github.com/Funny1Potato/dsh-outsourcing-expert/issues/1)）。工作目录不需要自己写——persona 行默认 `includeRuntimeContext: true`，宿主会把「当前工作目录」等作为运行时上下文单独注入。
 
@@ -128,8 +128,8 @@ persona 文案里只使用宿主注册过的 `{{model}}` / `{{provider}}`。宿�
 | `cordis.patch.yml` | 唯一的 patch 层：插入三条 `@deepseek-ai/dsh-agent-preset` 声明。三份花名册以官方 standard preset 为底，适配 DSH 0.2.2-rc.2 的导出结构，业务差别在 persona 与本插件的 `config`（`reverseHiring` / `mode`）——**改花名册时三处一起改** |
 | `src/index.js` | 可执行半侧：拦截、顺序纪律、纪律段、能力表缓存的读写与三条 `/outsourcing-models*` 命令（三个 preset 共用同一份代码，按插件行 `config.mode` 分行为） |
 | `tests/contract.test.mjs` | 契约测试（记录型 ctx 桩，不依赖宿主） |
-| `tests/preset-loading.test.mjs` | 三份预设的模块引用回归检查（issue #2，不依赖宿主） |
-| `scripts/verify-host.cjs` | 在已安装的宿主中挂载三份预设，用本地模型夹具执行真实异步委派和完成缓存，不调用外部 API |
+| `tests/preset-loading.test.mjs` | 离线检查三个预设的模块引用、选模配置及旧版工作流的启用条件 |
+| `scripts/verify-host.cjs` | 在宿主中验证三个预设的异步委派、完成缓存和工作流权限，模型与搜索使用本地模拟服务 |
 | `LICENSE` | MIT |
 
 ## 配置项（preset 里那行插件的 `config`）
@@ -147,13 +147,15 @@ persona 文案里只使用宿主注册过的 `{{model}}` / `{{provider}}`。宿�
 
 ```sh
 node --test        # 契约测试：导出形状、提示段字段、拒绝形状、白名单、子 Agent 判据、两个 preset 的规则差异、说话方式文案、能力表缓存的读写与两道门、persona 文案里的模板变量白名单
-node --test tests/preset-loading.test.mjs  # issue #2：三个 preset 各挂一次 subagent-control 主入口，不引用失效子路径
+node --test tests/preset-loading.test.mjs  # 检查名册、list_agents 和 workflow 的挂载条件
 node scripts/verify-host.cjs  # Windows 自动定位 PATH 中 dsh.cmd 所属桌面运行时；全程隔离 DSH_HOME
 ```
 
-### DSH 0.2.2-rc.3 和 0.3.0-rc.1 运行期兼容与复验
+### DSH 运行期兼容与复验
 
-三个预设沿用 `modelSelection` 和 `modelDiscovery` 开启选模与名册查询。两个宿主版本都支持 `subagent` 和 `subagent_fork`，委派后先返回名称，最终结果通过完成通知送达。
+[DSH 0.4.0-alpha.1](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-alpha.1) 移除了 workflow 和 Ralph。插件 1.2.6 仍要求加载两个工作流模块，三个预设都会显示「加载失败」。从 1.2.7 开始，三个预设通过宿主的 `pluginPackages` 查询 `@deepseek-ai/dsh-workflow-ptc` 和 `@deepseek-ai/dsh-tool-workflow`。两者齐全时保留原来的 `workflow` 工具，任一缺失或宿主没有提供查询服务时跳过整个工作流组。Ralph 仍默认禁用。
+
+三个预设独立于工作流加载 `subagent` 和 `subagent_fork`，沿用 `modelSelection` 和 `modelDiscovery` 开启选模与名册查询。委派后先返回名称，最终结果通过完成通知送达。
 
 DSH 0.3.0-rc.1 改用了工具注册表。插件 1.2.5 在这个版本上仍能加载，但无法正确识别名册工具和异步参数，导致首次委派可以跳过名册检查，提示里还会要求传 `run_in_background`。从 1.2.6 开始，插件按宿主提供的接口调用 `ctx.tools.schemas(agent)` 或 `ctx.tools.getAll(agent)`，用同一份会话工具列表检查委派顺序并生成提示。
 
@@ -163,11 +165,12 @@ DSH 0.3.0-rc.1 改用了工具注册表。插件 1.2.5 在这个版本上仍能�
 node scripts/verify-host.cjs "C:\Users\<用户名>\AppData\Local\Programs\DeepSeek Harness\DeepSeek Harness.exe"
 ```
 
-如果有解包的宿主，可用 `node scripts/verify-host.cjs --runtime <含 package.json 和 node_modules 的宿主目录>`。脚本使用宿主自己的加载器解析 YAML，在临时 `DSH_HOME` 中为三个预设分别创建会话和空缓存。它通过真实的父子 Agent 执行以下检查。
+如果有解包的宿主，可用 `node scripts/verify-host.cjs --runtime <宿主目录>`。该目录需包含声明宿主依赖的 `package.json` 和已安装的 `node_modules`。脚本通过宿主的包解析服务和加载器读取预设，在临时 `DSH_HOME` 中为三个预设分别创建会话和空缓存。它通过真实的父子 Agent 执行以下检查。
 
 1. 确认工具没有缺失或重复注册，提示包含 `wait_agent`，没有要求传 `run_in_background`。未查名册就委派时应被拒绝。
 2. 查出供应商和两个模型，指定与父会话不同的模型启动侦察。侦察期间再派任务应被拒绝，能力表仍未写入。
 3. 子会话调用 `web_search`，父会话调用 `list_agents` 和 `wait_agent`。确认父会话收到最终答复，缓存生成两条模型记录，再次装配提示时能读到能力表。
+4. 在提供工作流的旧宿主上，确认每个预设只注册一次 `workflow`。两个外包预设应拦截主会话的调用（`workflow denied`），领导模式应执行算术脚本并返回 231（`workflow executed`）。在 0.4.0-alpha.1 上三行均应显示 `workflow absent`。
 
 三个预设各输出一行 `PASS`，最后应看到 `PASS DSH <版本>: all three presets`。模型和搜索均使用本地模拟服务，无需 API key。脚本不验证桌面界面或真实联网调研质量。
 

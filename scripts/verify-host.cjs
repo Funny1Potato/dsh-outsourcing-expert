@@ -28,6 +28,10 @@ const parentCalls = [
   ['wait', 'wait_agent', { timeout_ms: 10000 }],
 ]
 const childCalls = [['search', 'web_search', { queries: ['fixture model capabilities'] }]]
+const workflowCall = ['workflow-check', 'workflow', {
+  meta: { name: 'compat-check', description: 'Verify the legacy workflow tool' },
+  script: 'return 212 + 19',
+}]
 
 function textOf(message) {
   return message.content.map(block => block.text).join('\n')
@@ -41,14 +45,15 @@ function checkResult(messages, id, expected, isError = false) {
 }
 
 // Drive both real agent loops with deterministic calls, including the two denied delegations.
-function fixtureAdapter(LlmAdapter, store) {
+function fixtureAdapter(LlmAdapter, store, expectWorkflow) {
+  const callsForParent = expectWorkflow ? [...parentCalls, workflowCall] : parentCalls
   class FixtureAdapter extends LlmAdapter {
     release = Promise.withResolvers()
 
     async listModels(provider) { return models.map(id => ({ provider, id, name: id })) }
     async *stream({ model, messages, tools }) {
       const child = model === 'other-model'
-      const calls = child ? childCalls : parentCalls
+      const calls = child ? childCalls : callsForParent
       const step = messages.filter(message => message.role === 'tool').length
       const call = calls[step]
       if (child) this.childMessages = messages
@@ -71,16 +76,16 @@ function fixtureAdapter(LlmAdapter, store) {
   return new FixtureAdapter()
 }
 
-async function verifyPreset(ctx, id, scratch, { LlmAdapter, createUserMessage }) {
+async function verifyPreset(ctx, id, scratch, { LlmAdapter, createUserMessage }, expectWorkflow) {
   assert.equal((await ctx.agentPresets.resolve(id)).broken, undefined, `${id} failed to mount`)
   const store = path.join(scratch, id, 'models.json')
-  const adapter = fixtureAdapter(LlmAdapter, store)
+  const adapter = fixtureAdapter(LlmAdapter, store, expectWorkflow)
   const unregister = ctx.llm.registerAdapter(['fixture'], adapter)
   let handle, timeout
   try {
     handle = await ctx.agents.create({
       sessionId: `verify-${id}`,
-      meta: { cwd: scratch },
+      meta: { cwd: path.join(scratch, 'work') },
       agentOptions: { provider: 'fixture', model: 'test-model' },
       setup: async child => { await ctx.agentPresets.mount(child, id) },
     })
@@ -89,6 +94,9 @@ async function verifyPreset(ctx, id, scratch, { LlmAdapter, createUserMessage })
     const discipline = assembly => assembly.sections.find(section => section.name === 'outsourcing-expert:discipline')?.text
     const initial = await assemble()
     const { tools } = initial
+    assert.equal(tools.filter(tool => tool.name === 'workflow').length, expectWorkflow ? 1 : 0,
+      `${id}: workflow availability does not match the installed host`)
+    assert.ok(!tools.some(tool => tool.name === 'ralph'), `${id}: Ralph must remain disabled`)
     for (const name of ['subagent', 'subagent_fork', 'list_subagent_models', 'list_agents', 'wait_agent']) {
       assert.equal(tools.filter(tool => tool.name === name).length, 1, `${id}: ${name} missing or duplicated`)
     }
@@ -115,6 +123,10 @@ async function verifyPreset(ctx, id, scratch, { LlmAdapter, createUserMessage })
     checkResult(messages, 'pending', /尚未完成.*wait_agent/, true)
     checkResult(messages, 'agents', /scout/)
     checkResult(messages, 'wait', /"timedOut":\s*false/)
+    if (expectWorkflow) {
+      // The leader runs the script. Both outsourcing presets must deny the same call.
+      checkResult(messages, 'workflow-check', id === 'leader' ? /\b231\b/ : /外包高手/, id !== 'leader')
+    }
     assert.equal(adapter.cachedBeforeWait, false, 'Activation receipt must not be cached')
     assert.ok(adapter.childMessages, `${id}: selected child model was never called`)
     checkResult(adapter.childMessages, 'search', /fixture-search-result/)
@@ -124,7 +136,8 @@ async function verifyPreset(ctx, id, scratch, { LlmAdapter, createUserMessage })
     const cached = discipline(await assemble())
     assert.match(cached, /fixture\/other-model/)
     assert.doesNotMatch(cached, /run_in_background/)
-    console.log(`PASS ${id}: mounted, roster enforced, model selected, search, wait, completion and cache verified`)
+    const workflow = expectWorkflow ? (id === 'leader' ? 'executed' : 'denied') : 'absent'
+    console.log(`PASS ${id}: mounted, roster enforced, model selected, search, wait, completion and cache verified, workflow ${workflow}`)
   } finally {
     clearTimeout(timeout)
     adapter.release.resolve()
@@ -139,12 +152,19 @@ async function verify(runtime) {
   // Keep the test profile, sessions and host scratch files out of the user's DSH home.
   process.env.DSH_HOME = path.join(scratch, 'home')
   process.env.DSH_TELEMETRY_DISABLED = '1'
-  process.env.TEMP = process.env.TMP = process.env.TMPDIR = scratch
-  const req = createRequire(path.join(runtime, 'package.json'))
+  const installAnchor = path.join(runtime, 'package.json')
+  const req = createRequire(installAnchor)
   const host = name => import(pathToFileURL(req.resolve(name)).href)
   let ctx
   try {
-    const { boot, loadOverlayPatches } = await host('@deepseek-ai/dsh-app-boot')
+    // DSH's Windows workflow sandbox requires a temp directory outside the workspace.
+    fs.mkdirSync(path.join(scratch, 'work'))
+    process.env.TEMP = process.env.TMP = process.env.TMPDIR = fs.mkdtempSync(path.join(scratch, 'tmp-'))
+    const { boot, loadOverlayPatches, createRuntimeResolution, PluginPackages } = await host('@deepseek-ai/dsh-app-boot')
+    const resolution = await createRuntimeResolution({ installAnchor, home: process.env.DSH_HOME })
+    const prepare = async root => { await root.plugin(PluginPackages, { resolution }) }
+    const expectWorkflow = ['@deepseek-ai/dsh-workflow-ptc', '@deepseek-ai/dsh-tool-workflow']
+      .every(name => resolution.entries.some(entry => entry.name === name))
     const llm = await host('@deepseek-ai/dsh-llm')
     // Let each host parse its own !!js tags. DSH 0.3's Cordis no longer exports entryListSchema.
     const readPatches = dir => loadOverlayPatches('preset-verify', path.join(dir, 'cordis.patch.yml'))
@@ -152,7 +172,8 @@ async function verify(runtime) {
     const base = readPatches(baseDir)
     const pluginDir = path.resolve(__dirname, '..')
     const patches = readPatches(pluginDir)
-    // Resolve the same modules from the installed host, without installing into a live profile.
+    // Let the host resolve its own packages after evaluating disabled groups.
+    // Only the plugin under test comes from this checkout.
     const localize = (value, presetId) => {
       if (!value || typeof value !== 'object') return
       if (value.name === '@deepseek-ai/dsh-agent-preset') presetId = value.config.id
@@ -160,19 +181,20 @@ async function verify(runtime) {
         value.name = pathToFileURL(path.join(pluginDir, 'src/index.js')).href
         assert.ok(presetIds.includes(presetId))
         value.config.storeDir = path.join(scratch, presetId)
-      } else if (typeof value.name === 'string' && value.name.startsWith('@deepseek-ai/')) {
-        value.name = pathToFileURL(req.resolve(value.name)).href
       }
       for (const child of Object.values(value)) localize(child, presetId)
     }
     localize(patches)
-    const config = path.join(scratch, 'cordis.yml')
+    const profile = path.join(resolution.profilesDir, 'verify')
+    fs.mkdirSync(profile, { recursive: true })
+    const config = path.join(profile, 'cordis.yml')
     fs.writeFileSync(config, '[]\n')
+    const hostTools = ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'tool-web']
+    if (expectWorkflow) hostTools.push('workflow-ptc', 'tool-workflow')
     const layers = [
       ...base,
       // Require the preset to supply its own tools, as in the Web and Desktop profiles.
-      ...['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'tool-web']
-        .map(id => ({ id, disabled: true })),
+      ...hostTools.map(id => ({ id, disabled: true })),
       { id: 'session-title-llm', disabled: true },
       { id: 'web', config: { searchProvider: 'fixture', fetchProvider: 'http' } },
       { insert: [
@@ -184,12 +206,12 @@ async function verify(runtime) {
       ] },
       ...patches,
     ]
-    ctx = await boot('preset-verify', config, layers, undefined, pathToFileURL(runtime + path.sep).href)
+    ctx = await boot('preset-verify', config, layers, prepare, pathToFileURL(runtime + path.sep).href)
     ctx.web.registerSearchProvider({
       id: 'fixture', available: () => true,
       async search() { return { content: 'fixture-search-result', sources: [], truncated: false } },
     })
-    for (const id of presetIds) await verifyPreset(ctx, id, scratch, llm)
+    for (const id of presetIds) await verifyPreset(ctx, id, scratch, llm, expectWorkflow)
     console.log(`PASS DSH ${JSON.parse(fs.readFileSync(req.resolve('@deepseek-ai/dsh-tool-subagent/package.json'), 'utf8')).version}: all three presets`)
   } finally {
     try { await ctx?.fiber.dispose() } finally {
